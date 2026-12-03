@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useState } from "react";
-import { Pencil, Plus, Ticket, Trash2 } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Pencil, Plus, Share2, Ticket, Trash2 } from "lucide-react";
 import { AdelantoPagosPanel } from "./components/AdelantoPagosPanel";
+import { CompartirModal } from "./components/CompartirModal";
 import { ControlPersonasPanel } from "./components/ControlPersonasPanel";
 import { EventFormModal } from "./components/EventFormModal";
 import { TablaQuincenas } from "./components/TablaQuincenas";
@@ -14,10 +15,21 @@ import {
   round2,
 } from "./utils/quincenaCalculator";
 import {
+  cargarCodigoGuardado,
   cargarEventos,
   crearIntegrantesIniciales,
+  guardarCodigoGuardado,
   guardarEventos,
 } from "./utils/storage";
+import { supabaseConfigurado } from "./utils/supabaseClient";
+import {
+  actualizarCodigoEnUrl,
+  crearSalaCompartida,
+  guardarCambiosSala,
+  leerCodigoDesdeUrl,
+  obtenerSalaCompartida,
+  suscribirSalaTiempoReal,
+} from "./utils/syncService";
 
 export default function App() {
   const [eventos, setEventos] = useState(cargarEventos);
@@ -25,10 +37,112 @@ export default function App() {
   const [tab, setTab] = useState("quincenas");
   const [modalModo, setModalModo] = useState(null);
   const [personaAdelantoId, setPersonaAdelantoId] = useState("");
+  const [codigoSala, setCodigoSala] = useState(
+    () => leerCodigoDesdeUrl() || cargarCodigoGuardado(),
+  );
+  const [syncEstado, setSyncEstado] = useState("local");
+  const [modalCompartirOpen, setModalCompartirOpen] = useState(false);
+
+  const lastSyncedJsonRef = useRef("");
+  const suppressNextPushRef = useRef(false);
+
+  const aplicarEventosRemotos = useCallback((remotos) => {
+    if (!Array.isArray(remotos) || remotos.length === 0) return;
+    const json = JSON.stringify(remotos);
+    if (json === lastSyncedJsonRef.current) return;
+    lastSyncedJsonRef.current = json;
+    suppressNextPushRef.current = true;
+    setEventos(remotos);
+    guardarEventos(remotos);
+  }, []);
+
+  const sincronizarDesdeNube = useCallback(
+    async (codigoObjetivo) => {
+      if (!codigoObjetivo || !supabaseConfigurado) return { ok: false };
+      setSyncEstado("cargando");
+      const res = await obtenerSalaCompartida(codigoObjetivo);
+      if (res.ok && res.eventos.length > 0) {
+        aplicarEventosRemotos(res.eventos);
+        setSyncEstado("sincronizado");
+      } else if (res.ok) {
+        setSyncEstado("sincronizado");
+      } else {
+        setSyncEstado("error");
+      }
+      return res;
+    },
+    [aplicarEventosRemotos],
+  );
+
+  useEffect(() => {
+    guardarCodigoGuardado(codigoSala);
+    actualizarCodigoEnUrl(codigoSala);
+
+    if (!codigoSala || !supabaseConfigurado) {
+      setSyncEstado("local");
+      return;
+    }
+
+    let activo = true;
+    sincronizarDesdeNube(codigoSala);
+
+    const desuscribir = suscribirSalaTiempoReal(
+      codigoSala,
+      (remotos) => {
+        if (!activo) return;
+        aplicarEventosRemotos(remotos);
+        setSyncEstado("sincronizado");
+      },
+      (status) => {
+        if (!activo) return;
+        if (status === "SUBSCRIBED") {
+          setSyncEstado("sincronizado");
+        }
+      },
+    );
+
+    const handleVisibility = () => {
+      if (document.visibilityState === "visible") {
+        sincronizarDesdeNube(codigoSala);
+      }
+    };
+    window.addEventListener("focus", handleVisibility);
+    document.addEventListener("visibilitychange", handleVisibility);
+
+    return () => {
+      activo = false;
+      desuscribir();
+      window.removeEventListener("focus", handleVisibility);
+      document.removeEventListener("visibilitychange", handleVisibility);
+    };
+  }, [codigoSala, aplicarEventosRemotos, sincronizarDesdeNube]);
 
   useEffect(() => {
     guardarEventos(eventos);
-  }, [eventos]);
+
+    if (suppressNextPushRef.current) {
+      suppressNextPushRef.current = false;
+      return;
+    }
+
+    if (!codigoSala || !supabaseConfigurado) return;
+
+    const jsonActual = JSON.stringify(eventos);
+    if (jsonActual === lastSyncedJsonRef.current) return;
+
+    setSyncEstado("guardando");
+    const timer = setTimeout(async () => {
+      const res = await guardarCambiosSala(codigoSala, eventos);
+      if (res.ok) {
+        lastSyncedJsonRef.current = jsonActual;
+        setSyncEstado("sincronizado");
+      } else {
+        setSyncEstado("error");
+      }
+    }, 350);
+
+    return () => clearTimeout(timer);
+  }, [eventos, codigoSala]);
 
   const eventoActivo = useMemo(
     () => eventos.find((e) => e.id === eventoActivoId) || eventos[0],
@@ -244,6 +358,35 @@ export default function App() {
     }));
   };
 
+  const handleCrearSala = async (codigoOpcional) => {
+    const res = await crearSalaCompartida(codigoOpcional, eventos);
+    if (res.ok) {
+      lastSyncedJsonRef.current = JSON.stringify(eventos);
+      setCodigoSala(res.codigo);
+      setSyncEstado("sincronizado");
+    }
+    return res;
+  };
+
+  const handleUnirseSala = async (codigoInput) => {
+    const res = await obtenerSalaCompartida(codigoInput);
+    if (res.ok) {
+      if (res.eventos.length > 0) {
+        aplicarEventosRemotos(res.eventos);
+        setEventoActivoId(res.eventos[0]?.id || "");
+      }
+      setCodigoSala(res.codigo);
+      setSyncEstado("sincronizado");
+    }
+    return res;
+  };
+
+  const handleSalirSala = () => {
+    lastSyncedJsonRef.current = "";
+    setCodigoSala("");
+    setSyncEstado("local");
+  };
+
   return (
     <div className="min-h-screen bg-neutral-50 text-neutral-900">
       <header className="bg-white border-b border-neutral-200 sticky top-0 z-30">
@@ -257,14 +400,46 @@ export default function App() {
             </span>
           </div>
 
-          <button
-            type="button"
-            onClick={() => setModalModo("nuevo")}
-            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-xs sm:text-sm font-semibold text-white transition-colors cursor-pointer"
-          >
-            <Plus className="w-4 h-4" />
-            Nuevo evento
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setModalCompartirOpen(true)}
+              className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border text-xs sm:text-sm font-semibold transition-colors cursor-pointer ${
+                codigoSala
+                  ? "bg-emerald-50 border-emerald-200 text-emerald-800 hover:bg-emerald-100"
+                  : "bg-white border-neutral-300 text-neutral-700 hover:bg-neutral-50"
+              }`}
+            >
+              {codigoSala ? (
+                <>
+                  <span
+                    className={`w-2 h-2 rounded-full ${
+                      syncEstado === "guardando" || syncEstado === "cargando"
+                        ? "bg-amber-500"
+                        : syncEstado === "error"
+                          ? "bg-red-500"
+                          : "bg-emerald-500"
+                    }`}
+                  />
+                  <span>Código: {codigoSala}</span>
+                </>
+              ) : (
+                <>
+                  <Share2 className="w-4 h-4" />
+                  <span>Compartir código</span>
+                </>
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setModalModo("nuevo")}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-xs sm:text-sm font-semibold text-white transition-colors cursor-pointer"
+            >
+              <Plus className="w-4 h-4" />
+              Nuevo evento
+            </button>
+          </div>
         </div>
       </header>
 
@@ -447,6 +622,18 @@ export default function App() {
         eventoEditar={modalModo === "editar" ? eventoActivo : null}
         onClose={() => setModalModo(null)}
         onGuardar={handleGuardarModal}
+      />
+
+      <CompartirModal
+        open={modalCompartirOpen}
+        codigoSala={codigoSala}
+        syncEstado={syncEstado}
+        supabaseConfigurado={supabaseConfigurado}
+        onClose={() => setModalCompartirOpen(false)}
+        onCrearSala={handleCrearSala}
+        onUnirseSala={handleUnirseSala}
+        onSalirSala={handleSalirSala}
+        onForzarRefresco={() => sincronizarDesdeNube(codigoSala)}
       />
     </div>
   );

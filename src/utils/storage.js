@@ -1,5 +1,26 @@
 const STORAGE_KEY = "cuotaplan_eventos_v1";
 const LEGACY_STORAGE_KEY = "festival_pagos_eventos_v1";
+const CODIGO_STORAGE_KEY = "cuotaplan_codigo_v1";
+
+export const cargarCodigoGuardado = () => {
+  try {
+    return localStorage.getItem(CODIGO_STORAGE_KEY) || "";
+  } catch {
+    return "";
+  }
+};
+
+export const guardarCodigoGuardado = (codigo) => {
+  try {
+    if (codigo) {
+      localStorage.setItem(CODIGO_STORAGE_KEY, codigo);
+    } else {
+      localStorage.removeItem(CODIGO_STORAGE_KEY);
+    }
+  } catch {
+    return;
+  }
+};
 
 export const crearIntegrantesIniciales = (cantidad, yaExistentes = []) => {
   const total = Math.max(1, Math.floor(Number(cantidad) || 1));
